@@ -18,9 +18,13 @@ The live data that [astrotempo.com](https://astrotempo.com/) reads, fetched on a
 
 How the jobs behave:
 
-- A file is replaced only when the new data passes validation; otherwise the last good file is kept and an issue
-  is opened.
-- CelesTrak is asked at most once per 4 hours and never retried after a non-200 reply (its usage policy).
+- A file is replaced only when the new data passes validation; otherwise the last good file is kept and the
+  failure is reported in an issue.
+- CelesTrak is asked at most once per 4 hours and never retried after a non-200 reply (its usage policy). When it
+  refuses, the kept satellite file counts as fine while it is less than 12 hours old.
+- NASA and JPL replies that only mean "busy" (HTTP 429, 5xx, a dropped connection) are tried up to three more
+  times, honouring `Retry-After`, with at most 5 minutes of waiting per run.
+- Failures go into one open issue ("Data job failed"), which the next fully successful daily run closes.
 - Small-body elements are requested with `full-prec=1`.
 - The list of spacecraft comes from <https://astrotempo.com/data/spacecraft-sources.json>, or from
   `spacecraft-sources.json` here when the site cannot be reached.
