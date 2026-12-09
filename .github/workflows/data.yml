@@ -33,10 +33,11 @@ env:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Room for the fetch script's retry waits (at most 5 minutes in all).
+    timeout-minutes: 25
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deploy1.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -74,12 +75,36 @@ jobs:
         with:
           path: site
           retention-days: 1
-      - id: deployment
+      # GitHub sometimes cannot find the artifact it has just finalized ("No artifacts named github-pages"): the
+      # deploy is tried once more after a short wait before the run counts as failed.
+      - id: deploy1
         if: always() && steps.pick.outcome == 'success'
+        continue-on-error: true
         uses: actions/deploy-pages@v5
-      - name: Open an issue when a job fails
+      - name: Wait before deploying again
+        if: always() && steps.deploy1.outcome == 'failure'
+        run: sleep 30
+      - id: deployment
+        if: always() && steps.deploy1.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+      # One open issue for failures, not one per run: a new failure adds a comment to it, and the next run in which
+      # all five jobs succeed closes it.
+      - name: Report a failed job
         if: failure() && steps.fetch.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOBS: ${{ steps.pick.outputs.jobs }}
         run: |
-          gh issue create --title "Data job failed: ${{ steps.pick.outputs.jobs }}" --body "A scheduled data job failed validation or could not reach its source. The last good data was kept. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          open=$(gh issue list --state open --search 'in:title "Data job failed"' --json number --jq '.[0].number')
+          if [ -n "$open" ]; then gh issue comment "$open" --body "Failed again ($JOBS). The last good data was kept. Run: $RUN";
+          else gh issue create --title "Data job failed" --body "A data job ($JOBS) failed validation or could not reach its source. The last good data was kept. Run: $RUN"; fi
+      - name: Close the failure issue after a good run
+        if: success() && steps.fetch.outcome == 'success' && steps.pick.outputs.jobs == 'smallbodies neo satellites nasa spacecraft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for n in $(gh issue list --state open --search 'in:title "Data job failed"' --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Every job succeeded in $RUN."
+          done

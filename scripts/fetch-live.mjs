@@ -33,17 +33,43 @@ async function craftList() {
 mkdirSync(OUT, { recursive: true });
 
 class Invalid extends Error {}
+// A source did not answer this time, but the kept file is still recent enough: a warning, not a failure.
+class Kept extends Error {}
 const check = (cond, msg) => {
   if (!cond) throw new Invalid(msg);
 };
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 
-async function getJson(url) {
-  const res = await fetch(url, { headers: { 'User-Agent': UA } });
-  // CelesTrak asks clients to stop on any non-200 reply rather than retry (usage policy).
-  if (res.status !== 200) throw new Error(`${url}: HTTP ${res.status}`);
-  return res.json();
+// One GET with the site's User-Agent. NASA and JPL answers that are only "busy" (HTTP 429, 5xx, a dropped
+// connection) are tried again up to three times, waiting as long as Retry-After asks (or 20, 40 and 80 s), so a
+// passing hiccup at JPL or a short rate limit at nasa.gov no longer fails the day's job. CelesTrak is never tried
+// again: its usage policy asks clients to stop on any non-200 reply. All waits together are capped at 5 minutes per
+// run, so a source that stays rate-limited cannot push the run past the workflow's time limit.
+let waitBudget = 300e3;
+const sleep = (ms) => {
+  waitBudget -= ms;
+  return new Promise((r) => setTimeout(r, ms));
+};
+async function get(url) {
+  const retry = !new URL(url).hostname.endsWith('celestrak.org');
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, { headers: { 'User-Agent': UA } });
+    } catch (e) {
+      if (!retry || attempt >= 3 || waitBudget < 20e3 * 2 ** attempt) throw new Error(`${url}: ${e.message}`);
+      await sleep(20e3 * 2 ** attempt);
+      continue;
+    }
+    if (res.status === 200) return res;
+    const busy = res.status === 429 || res.status >= 500;
+    const after = Number(res.headers.get('retry-after'));
+    const wait = Math.min(finite(after) && after > 0 ? after * 1e3 : 20e3 * 2 ** attempt, 120e3);
+    if (!retry || !busy || attempt >= 3 || waitBudget < wait) throw new Error(`${url}: HTTP ${res.status}`);
+    await sleep(wait);
+  }
 }
+const getJson = async (url) => (await get(url)).json();
 
 const nowJd = Date.now() / 864e5 + 2440587.5;
 
@@ -116,7 +142,17 @@ const JOBS = {
     const groups = ['stations', 'visual'];
     const all = new Map();
     for (const g of groups) {
-      const r = await getJson(`https://celestrak.org/NORAD/elements/gp.php?GROUP=${g}&FORMAT=json`);
+      let r;
+      try {
+        r = await getJson(`https://celestrak.org/NORAD/elements/gp.php?GROUP=${g}&FORMAT=json`);
+      } catch (e) {
+        // CelesTrak refuses now and then (HTTP 403 when an address has asked too often, which happens on GitHub's
+        // shared runner addresses, or a dropped connection). It is not asked again; the last file stays, and that
+        // is only a failure once the kept elements are more than 12 hours old (satellite positions drift).
+        const kept = existsSync(`${OUT}/satellites.json`) && Date.parse(JSON.parse(readFileSync(`${OUT}/satellites.json`, 'utf8')).meta.fetched_at);
+        if (kept && Date.now() - kept < 12 * 36e5) throw new Kept(`${e.message} (kept file from ${new Date(kept).toISOString()})`);
+        throw e;
+      }
       check(Array.isArray(r) && r.length > 0, `empty CelesTrak group ${g}`);
       for (const s of r) all.set(s.NORAD_CAT_ID, s);
     }
@@ -158,11 +194,7 @@ const JOBS = {
     const NAMED = { ouml: 'ö', auml: 'ä', uuml: 'ü', Ouml: 'Ö', Auml: 'Ä', Uuml: 'Ü', szlig: 'ß', aacute: 'á', eacute: 'é', iacute: 'í', oacute: 'ó', uacute: 'ú', Aacute: 'Á', Eacute: 'É', agrave: 'à', egrave: 'è', ograve: 'ò', ccedil: 'ç', ntilde: 'ñ', ocirc: 'ô', ecirc: 'ê', acirc: 'â', scaron: 'š', ccaron: 'č', zcaron: 'ž', Scaron: 'Š', Ccaron: 'Č', Zcaron: 'Ž' };
     const entities = (x) => x.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&([A-Za-z]+);/g, (m, n) => NAMED[n] ?? m);
     const text = (s) => entities(String(s ?? '').replace(/<[^>]+>/g, '').replace(/&#8217;|&rsquo;/g, '’').replace(/&#8216;|&lsquo;/g, '‘').replace(/&#8220;|&ldquo;/g, '“').replace(/&#8221;|&rdquo;/g, '”').replace(/&#8211;/g, '–').replace(/&#8212;/g, '—').replace(/&copy;|&#169;/g, '©').replace(/&amp;/g, '&').replace(/&#038;/g, '&').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim());
-    const getText = async (url) => {
-      const res = await fetch(url, { headers: { 'User-Agent': UA } });
-      if (res.status !== 200) throw new Error(`${url}: HTTP ${res.status}`);
-      return res.text();
-    };
+    const getText = async (url) => (await get(url)).text();
     // Photos go to a fresh folder that replaces the old one only when the job succeeds, so old photos never
     // pile up on the data branch and a failed run leaves the last good set in place.
     const NEW = `${OUT}/photos.new`;
@@ -221,8 +253,12 @@ const JOBS = {
         if (!m.source_url || !w || !h) continue;
         // The same image under two pages (a planet and a spacecraft) is downloaded once.
         if (!existsSync(`${NEW}/${p.id}.img`)) {
-          const img = await fetch(`${m.source_url}?w=1200`, { headers: { 'User-Agent': UA } });
-          if (img.status !== 200) continue;
+          let img;
+          try {
+            img = await get(`${m.source_url}?w=1200`);
+          } catch {
+            continue;
+          }
           writeFileSync(`${NEW}/${p.id}.img`, Buffer.from(await img.arrayBuffer()));
           photoCount++;
         }
@@ -390,6 +426,10 @@ for (const name of jobs) {
     writeFileSync(`${OUT}/${file}`, JSON.stringify({ meta: { ...meta, fetched_at: new Date().toISOString() }, data }));
     console.log(`${name}: ${meta.records} records -> ${OUT}/${file}`);
   } catch (err) {
+    if (err instanceof Kept) {
+      console.error(`${name} not refreshed, recent file kept: ${err.message}`);
+      continue;
+    }
     failed = true;
     console.error(`${name} FAILED, previous file (if any) kept: ${err.message}`);
   }
